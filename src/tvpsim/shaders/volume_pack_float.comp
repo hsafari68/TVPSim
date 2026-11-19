@@ -1,0 +1,12 @@
+#version 430 core
+#extension GL_ARB_gpu_shader_fp64 : require
+layout(local_size_x=128) in;
+// COMMON
+layout(std430,binding=6) writeonly buffer Packed { float valuesOut[]; };
+uniform int field;
+void main() {
+    int j=groupIndex()*128+int(gl_LocalInvocationID.x);
+    if(j>=count) return;
+    double value=field==5?1.0lf-cell(j,0)/p(0):cell(j,field);
+    valuesOut[j]=float(value);
+}

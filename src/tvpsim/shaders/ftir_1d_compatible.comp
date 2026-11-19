@@ -1,0 +1,208 @@
+#version 430 core
+#extension GL_ARB_gpu_shader_fp64 : require
+// Cell-parallel reactions; each workgroup owns one independent candidate.
+// Persistent SSBO state avoids cross-driver shared FP64 state optimization.
+layout(local_size_x=128) in;
+const int WORK_STRIDE=12;
+const int STATUS_STRIDE=12;
+layout(std430,binding=0) readonly buffer Inputs { double inputs[]; };
+layout(std430,binding=1) coherent buffer States { double state[]; };
+layout(std430,binding=2) coherent buffer Work { double work[]; };
+layout(std430,binding=3) writeonly buffer Outputs { double outputs[]; };
+uniform int nz, ns, nt, candidateCount, firstStep, lastStep, maxIterations;
+uniform double tolerance;
+shared int outputIndex, failure;
+shared double maxError;
+const double LN2=0.693147180559945309417232121458lf;
+const double LN10=2.302585092994045684017991454684lf;
+const double RGAS=8.31446261815324lf;
+
+int candidate;
+int wi(int j,int k) { return WORK_STRIDE*(candidate*nz+j)+k; }
+int ai(int k) { return WORK_STRIDE*nz*candidateCount+STATUS_STRIDE*candidate+k; }
+double p(int i) { return inputs[50*candidate+i]; }
+double e(int i) { return inputs[50*candidate+30+i]; }
+double endtime(int i) { return inputs[50*candidateCount+i]; }
+double level(int i) { return inputs[50*candidateCount+ns+i]; }
+int outputStep(int i) { return int(inputs[50*candidateCount+2*ns+i]); }
+double cell(int i,int k) { return state[5*(candidate*nz+i)+k]; }
+double exp64(double x) {
+    // Exact zero avoids polynomial work for zero activation energies.
+    if(x==0.0lf) return 1.0lf;
+    x=clamp(x,-600.0lf,600.0lf);
+    int n=int(floor(x/LN2+0.5lf));
+    precise double r=x-double(n)*LN2;
+    // Degree-14 Taylor polynomial on [-ln(2)/2, ln(2)/2].
+    // Unrolled FP64 Horner evaluation has no recurrence divisions or FP32 casts.
+    // The truncation error is below 1.36e-19 on the reduced interval.
+    precise double result=1.14707455977297247138516979786821e-11lf;
+    result=result*r+1.60590438368216145993923771701549e-10lf;
+    result=result*r+2.08767569878680989792100903212014e-9lf;
+    result=result*r+2.50521083854417187750521083854417e-8lf;
+    result=result*r+2.75573192239858906525573192239859e-7lf;
+    result=result*r+2.75573192239858906525573192239859e-6lf;
+    result=result*r+2.48015873015873015873015873015873e-5lf;
+    result=result*r+1.98412698412698412698412698412698e-4lf;
+    result=result*r+1.38888888888888888888888888888889e-3lf;
+    result=result*r+8.33333333333333333333333333333333e-3lf;
+    result=result*r+4.16666666666666666666666666666667e-2lf;
+    result=result*r+1.66666666666666666666666666666667e-1lf;
+    result=result*r+0.5lf;
+    result=result*r+1.0lf;
+    result=result*r+1.0lf;
+    precise double power=packDouble2x32(uvec2(0u,uint(n+1023)<<20));
+    return result*power;
+}
+double beer_cell_factor(double tau) {
+    if(tau<1e-5lf) return 1.0lf-tau/2.0lf+tau*tau/6.0lf-tau*tau*tau/24.0lf+tau*tau*tau*tau/120.0lf;
+    return (1.0lf-exp64(-tau))/tau;
+}
+double free_volume(double M,double T) {
+    precise double X=clamp(1.0lf-M/p(0),0.0lf,1.0lf);
+    precise double phi=(1.0lf-X)/((1.0lf-X)+p(21)/p(22)*X);
+    return max((0.025lf+p(17)*(T-p(19)))*phi+(0.025lf+p(18)*(T-p(20)))*(1.0lf-phi),1e-10lf);
+}
+void rates(double M,double T,out double kp,out double kt,out double kz) {
+    precise double f=free_volume(M,T), d=(1.0lf/T-1.0lf/p(16))/RGAS;
+    precise double kpb=p(3)*exp64(-p(13)*d), ktb=p(4)*exp64(-p(14)*d);
+    kz=p(5)*exp64(-p(15)*d);
+    precise double invp=1.0lf/p(10)+p(13)/(p(8)*RGAS)*(1.0lf/T-1.0lf/p(16));
+    precise double invt=1.0lf/p(11)+p(14)/(p(9)*RGAS)*(1.0lf/T-1.0lf/p(16));
+    kp=kpb/(1.0lf+exp64(p(8)*(1.0lf/f-invp)));
+    precise double a=p(12)*kp*max(M,0.0lf)/ktb+exp64(-p(9)*(1.0lf/f-invt));
+    kt=ktb*a/(1.0lf+a);
+}
+double diffusivity(double M,double T) {
+    return p(23)*exp64(-p(24)*(1.0lf/free_volume(M,T)-1.0lf/free_volume(p(0),e(2))));
+}
+double harmonic(double a,double b) { return a+b>0.0lf?2.0lf*a*b/(a+b):0.0lf; }
+void radical_root(double Rn,double Zn,double source,double kt,double kz,double h,out double R,out double Z) {
+    precise double s=Rn+h*source;
+    if(s==0.0lf) { R=0.0lf; Z=Zn; return; }
+    precise double lo=0.0lf,hi=s,b=1.0lf+h*kz*Zn;
+    R=2.0lf*s/(b+sqrt(b*b+8.0lf*h*kt*s));
+    for(int k=0;k<80;k++) {
+        precise double d=1.0lf+h*kz*R;
+        precise double F=R-s+h*kz*R*Zn/d+2.0lf*h*kt*R*R;
+        if(abs(F)<=2e-13lf*max(s,1e-30lf)) break;
+        if(F>0.0lf) hi=R; else lo=R;
+        precise double derivative=1.0lf+h*kz*Zn/(d*d)+4.0lf*h*kt*R;
+        precise double trial=R-F/derivative;
+        R=trial>lo&&trial<hi?trial:0.5lf*(lo+hi);
+    }
+    Z=Zn/(1.0lf+h*kz*R);
+}
+double reaction(int j,double h) {
+    precise double Mn=cell(j,0),PIn=cell(j,1),Zn=cell(j,2),Rn=cell(j,3),Tn=cell(j,4);
+    precise double intensity=work[wi(j,5)];
+    precise double eps=LN10*0.1lf*p(28);
+    precise double kabs=eps*p(29)*1e-9lf/(6.02214076e23lf*6.62607015e-34lf*299792458.0lf)*intensity;
+    precise double PI=PIn/(1.0lf+h*p(7)*kabs),g=2.0lf*p(6)*kabs*PI;
+    precise double heat=int(e(4))!=1?h*eps*PI*intensity/p(25):0.0lf;
+    precise double mg=Mn,tg=Tn,M=Mn,T=Tn,R=Rn,Z=Zn,error=1.0lf;
+    precise double errM=0.0lf,errR=0.0lf,errZ=0.0lf;int iterations=0;
+    bool success=false;
+    for(int it=0;it<maxIterations;it++) {
+        precise double kp,kt,kz; rates(mg,tg,kp,kt,kz);
+        radical_root(Rn,Zn,g,kt,kz,h,R,Z);
+        M=Mn/(1.0lf+h*kp*R);
+        T=int(e(4))!=1?Tn+p(27)/p(25)*(Mn-M)+heat:Tn;
+        precise double kpc,ktc,kzc;rates(M,T,kpc,ktc,kzc);
+        errM=abs(M-Mn+h*kpc*M*R)/p(0);
+        errR=abs(R-Rn-h*g+h*kzc*R*Z+2.0lf*h*ktc*R*R)/max(Rn+h*g,1e-24lf);
+        errZ=abs(Z-Zn+h*kzc*R*Z)/max(Zn,1e-24lf);
+        error=max(errM,max(errR,errZ));
+        iterations=it+1;
+        if(error<tolerance) {success=true;break;}
+        mg=0.1lf*mg+0.9lf*M;tg=0.1lf*tg+0.9lf*T;
+    }
+    // Preserve detailed failed-solve diagnostics without global writes on success.
+    if(!success) {
+        work[wi(j,7)]=errM;work[wi(j,8)]=errR;work[wi(j,9)]=errZ;work[wi(j,10)]=double(iterations);
+        return -1.0lf;
+    }
+    state[5*(candidate*nz+j)]=M;state[5*(candidate*nz+j)+1]=PI;state[5*(candidate*nz+j)+2]=Z;state[5*(candidate*nz+j)+3]=R;state[5*(candidate*nz+j)+4]=T;
+    return error;
+}
+void diffuse_serial(int col,double h,int topmode,int bottommode,double topval,double bottomval,double toptransfer,double bottomtransfer) {
+    for(int j=0;j<nz;j++) {work[wi(j,1)]=0.0lf;work[wi(j,2)]=1.0lf;work[wi(j,3)]=0.0lf;work[wi(j,4)]=cell(j,col);}
+    for(int j=0;j<nz-1;j++) {
+        precise double a=h*harmonic(work[wi(j,0)],work[wi(j+1,0)])/(e(1)*e(1));
+        work[wi(j,2)]+=a;work[wi(j+1,2)]+=a;work[wi(j,3)]=-a;work[wi(j+1,1)]=-a;
+    }
+    for(int side=0;side<2;side++) {
+        int j=side==0?0:nz-1,mode=side==0?topmode:bottommode;
+        precise double val=side==0?topval:bottomval,tr=side==0?toptransfer:bottomtransfer,D=work[wi(j,0)];
+        precise double conductance=0.0lf;
+        if(mode==1) conductance=2.0lf*D/e(1);
+        else if(mode==2&&tr>0.0lf&&D>0.0lf) conductance=1.0lf/(1.0lf/tr+e(1)/(2.0lf*D));
+        precise double a=h*conductance/e(1);work[wi(j,2)]+=a;work[wi(j,4)]+=a*val;
+    }
+    for(int j=1;j<nz;j++) {
+        precise double v=work[wi(j,1)]/work[wi(j-1,2)];
+        work[wi(j,2)]-=v*work[wi(j-1,3)];work[wi(j,4)]-=v*work[wi(j-1,4)];
+    }
+    state[5*(candidate*nz+nz-1)+col]=work[wi(nz-1,4)]/work[wi(nz-1,2)];
+    for(int j=nz-2;j>=0;j--) state[5*(candidate*nz+j)+col]=(work[wi(j,4)]-work[wi(j,3)]*cell(j+1,col))/work[wi(j,2)];
+}
+void transport(double h) {
+    int tid=int(gl_LocalInvocationID.x);
+    for(int j=tid;j<nz;j+=128) work[wi(j,0)]=diffusivity(cell(j,0),cell(j,4));
+    memoryBarrierBuffer();barrier();
+    if(tid==0) diffuse_serial(2,h,int(e(6)),int(e(7)),e(8),e(9),e(10),e(11));
+    memoryBarrierBuffer();barrier();
+    if(int(e(4))==0) {
+        for(int j=tid;j<nz;j+=128) work[wi(j,0)]=e(19);
+        memoryBarrierBuffer();barrier();
+        if(tid==0) diffuse_serial(4,h,int(e(12)),int(e(13)),e(14),e(15),e(16),e(17));
+        memoryBarrierBuffer();barrier();
+    }
+}
+void record_output() {
+    int tid=int(gl_LocalInvocationID.x);
+    for(int j=tid;j<nz;j+=128) for(int col=0;col<5;col++) outputs[((candidate*nt+outputIndex)*nz+j)*5+col]=cell(j,col);
+    memoryBarrierBuffer();barrier();
+    if(tid==0) outputIndex++;
+    barrier();
+}
+void main() {
+    candidate=int(gl_WorkGroupID.x);
+    int tid=int(gl_LocalInvocationID.x);
+    if(tid==0) {
+        if(firstStep==0) for(int k=0;k<STATUS_STRIDE;k++) work[ai(k)]=0.0lf;
+        outputIndex=firstStep==0?0:int(work[ai(1)]);failure=firstStep==0?0:int(work[ai(0)]);
+        maxError=firstStep==0?0.0lf:work[ai(2)];
+    }
+    if(firstStep==0) for(int j=tid;j<nz;j+=128) {state[5*(candidate*nz+j)]=p(0);state[5*(candidate*nz+j)+1]=p(1);state[5*(candidate*nz+j)+2]=p(2);state[5*(candidate*nz+j)+3]=0.0lf;state[5*(candidate*nz+j)+4]=e(2);}
+    memoryBarrierBuffer();barrier();
+    if(firstStep==0&&nt>0&&outputStep(0)==0) record_output();
+    for(int si=firstStep;si<lastStep;si++) {
+        if(failure!=0) break;
+        precise double h=endtime(si)-(si==0?0.0lf:endtime(si-1));
+        transport(0.5lf*h);
+        if(tid==0) {
+            precise double optical=0.0lf;
+            for(int j=0;j<nz;j++) {
+                precise double PI=int(e(5))!=0?cell(j,1):p(1),depth=e(18)*PI*e(1);
+                work[wi(j,5)]=e(3)*level(si)*exp64(-optical)*beer_cell_factor(depth);optical+=depth;
+            }
+        }
+        memoryBarrierBuffer();barrier();
+        for(int j=tid;j<nz;j+=128) work[wi(j,6)]=reaction(j,h);
+        memoryBarrierBuffer();barrier();
+        if(tid==0) for(int j=0;j<nz;j++) {
+            precise double err=work[wi(j,6)];
+            if(err<0.0lf&&failure==0) {
+                failure=si+1;work[ai(3)]=double(j);
+                work[ai(4)]=work[wi(j,7)];work[ai(5)]=work[wi(j,8)];work[ai(6)]=work[wi(j,9)];
+                work[ai(7)]=work[wi(j,5)];work[ai(8)]=tolerance;work[ai(9)]=h;
+                work[ai(10)]=work[wi(j,10)];
+            } else if(err>=0.0lf) maxError=max(maxError,err);
+        }
+        barrier();
+        if(failure!=0) break;
+        transport(0.5lf*h);
+        if(outputIndex<nt&&outputStep(outputIndex)==si+1) record_output();
+    }
+    if(tid==0) {work[ai(0)]=double(failure);work[ai(1)]=double(outputIndex);work[ai(2)]=maxError;}
+}

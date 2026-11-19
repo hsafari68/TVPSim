@@ -1,0 +1,6 @@
+include CITATION.cff
+recursive-include docs *.md
+include docs/figures/calibration_fit.png
+include docs/figures/simulation_output.png
+recursive-include examples *.py
+recursive-include tests *.py

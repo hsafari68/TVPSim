@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tvpsim"
+version = "5.0.4"
+description = "TVPSim: A GPU-Accelerated Photopolymerization Simulator for Tomographic Volumetric Printing"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "Hossein Safari"}]
+license = "LicenseRef-TVPSim-Non-Commercial-1.0"
+license-files = ["LICENSE"]
+keywords = ["volumetric printing", "photopolymerization", "reaction-diffusion", "ATR-FTIR"]
+dependencies = [
+    "numpy>=1.24,<3",
+    "scipy>=1.11",
+    "pandas>=2.0",
+    "openpyxl>=3.1",
+    "matplotlib>=3.7",
+]
+
+[project.optional-dependencies]
+fast = ["numba>=0.59"]
+gpu = ["PyOpenGL>=3.1.7", "glfw>=2.6"]
+mesh = ["scikit-image>=0.22,<1", "vtk>=9.3,<10"]
+all = [
+    "numba>=0.59", "PyOpenGL>=3.1.7", "glfw>=2.6",
+    "scikit-image>=0.22,<1", "vtk>=9.3,<10",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tvpsim = ["shaders/*.comp", "shaders/*.glsl", "resources/*.xlsx", "resources/*.json"]

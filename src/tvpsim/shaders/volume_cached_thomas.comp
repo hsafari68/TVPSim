@@ -1,0 +1,45 @@
+#version 430 core
+#extension GL_ARB_gpu_shader_fp64 : require
+layout(local_size_x=64) in;
+// COMMON
+// TRANSPORT
+layout(std430,binding=6) buffer Work { double work[]; };
+void main(){
+    int row=groupIndex()*64+int(gl_LocalInvocationID.x);
+    if(row>=lineCount || status[0]!=0u)return;
+    int line=int(factors[2*count+row]),start,stride,length;
+    lineGeometry(line,start,stride,length);
+    double cp=0.0lf,zprevious=0.0lf,tprevious=0.0lf;
+    double dx=spacing[axis],qt=stepSize*(p(26)/p(25))/(dx*dx);
+    for(int k=0;k<length;k++){
+        int j=start+k*stride;double a,b,c,d;
+        systemAt(j,k,length,stride,0,a,b,c,d);
+        double inverse=1.0lf/(b-a*cp);
+        cp=c*inverse;zprevious=(d-a*zprevious)*inverse;
+        work[j]=cp;work[count+j]=zprevious;
+        if(thermal==0){
+            double rhs=cell(j,4),aT=0.0lf;
+            if(mask[j]!=0u){
+                if(k>0 && mask[j-stride]!=0u)aT=-qt;
+                for(int side=0;side<2;side++){
+                    int near=k+(side==0?-1:1),ij=j+(side==0?-stride:stride);
+                    if(near<0 || near>=length || mask[ij]==0u){
+                        int face=(near<0 || near>=length)?2*axis+side:6;
+                        rhs+=stepSize*faceConductance(p(26)/p(25),dx,1,face)*bc(1,face,1);
+                    }
+                }
+            }
+            tprevious=(rhs-aT*tprevious)*factors[count+j];
+            work[2*count+j]=tprevious;
+        }
+    }
+    memoryBarrierBuffer();
+    double zn=0.0lf,tn=0.0lf;
+    for(int k=length-1;k>=0;k--){
+        int j=start+k*stride;
+        zn=work[count+j]-work[j]*zn;state[2*count+j]=zn;
+        if(thermal==0){tn=work[2*count+j]-factors[j]*tn;state[4*count+j]=tn;}
+        if(isnan(zn)||isinf(zn)||zn < -1e-12lf ||
+           (thermal==0 && (isnan(tn)||isinf(tn)||tn<=0.0lf)))atomicMax(status[0],uint(j+1));
+    }
+}

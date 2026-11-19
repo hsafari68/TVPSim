@@ -1,0 +1,109 @@
+#version 430 core
+#extension GL_ARB_gpu_shader_fp64 : require
+#define CAPACITY 32
+layout(local_size_x=CAPACITY) in;
+// COMMON
+// TRANSPORT
+// FP32 factorization/correction, FP64 state and residuals. Solve INCREMENTS:
+// (I-hL) delta = hL u, so uniform temperature cannot acquire FP32 baseline drift.
+shared float lower[CAPACITY],diagonal[CAPACITY],upper[CAPACITY],rhs[CAPACITY];
+shared float tlower[CAPACITY],tdiagonal[CAPACITY],tupper[CAPACITY],trhs[CAPACITY];
+shared double solution[CAPACITY],tsolution[CAPACITY];
+shared uint correctionNeeded;
+uniform double linearTolerance, oxygenReference;
+uniform int maxRefinements, preconditionerSpan;
+void syncShared() { memoryBarrierShared();barrier(); }
+void deltaSystem(int j,int k,int length,int stride,int col,
+                 out double a,out double b,out double c,out double d) {
+    a=0.0lf;b=1.0lf;c=0.0lf;d=0.0lf;
+    if(mask[j]==0u) return;
+    double value=cell(j,col==0?2:4);
+    double D=col==0?diffusion[j]:p(26)/p(25),dx=spacing[axis];
+    for(int side=0;side<2;side++) {
+        int near=k+(side==0?-1:1),ij=j+(side==0?-stride:stride);
+        if(near>=0 && near<length && mask[ij]!=0u) {
+            double Dn=col==0?diffusion[ij]:p(26)/p(25);
+            double q=stepSize*harmonic(D,Dn)/(dx*dx);
+            b+=q;if(side==0) a=-q;else c=-q;
+            d+=q*(cell(ij,col==0?2:4)-value);
+        } else {
+            int face=(near<0 || near>=length)?2*axis+side:6;
+            double q=stepSize*faceConductance(D,dx,col,face);
+            b+=q;d+=q*(bc(col,face,1)-value);
+        }
+    }
+}
+void pcr(int k,int length,int span) {
+    for(int gap=1;gap<min(length,span);gap*=2) {
+        float a=lower[k],b=diagonal[k],c=upper[k],d=rhs[k];
+        float ta=tlower[k],tb=tdiagonal[k],tc=tupper[k],td=trhs[k];
+        float na=0.0,nb=b,nc=0.0,nd=d,nta=0.0,ntb=tb,ntc=0.0,ntd=td;
+        if(k<length && k>=gap) {
+            float r=a/diagonal[k-gap];na=-r*lower[k-gap];nb-=r*upper[k-gap];nd-=r*rhs[k-gap];
+            if(thermal==0) {float tr=ta/tdiagonal[k-gap];nta=-tr*tlower[k-gap];ntb-=tr*tupper[k-gap];ntd-=tr*trhs[k-gap];}
+        }
+        if(k<length && k+gap<length) {
+            float r=c/diagonal[k+gap];nc=-r*upper[k+gap];nb-=r*lower[k+gap];nd-=r*rhs[k+gap];
+            if(thermal==0) {float tr=tc/tdiagonal[k+gap];ntc=-tr*tupper[k+gap];ntb-=tr*tlower[k+gap];ntd-=tr*trhs[k+gap];}
+        }
+        syncShared();
+        lower[k]=na;diagonal[k]=nb;upper[k]=nc;rhs[k]=nd;
+        tlower[k]=nta;tdiagonal[k]=ntb;tupper[k]=ntc;trhs[k]=ntd;
+        syncShared();
+    }
+}
+void main() {
+    int row=groupIndex();
+    // Do not branch on a status word another workgroup can change before barriers.
+    if(row>=lineCount) return;
+    int line=activeLines[row];
+    int start,stride,length;lineGeometry(line,start,stride,length);
+    int k=int(gl_LocalInvocationID.x),j=start+k*stride;
+    double a=0.0lf,b=1.0lf,c=0.0lf,d=0.0lf;
+    double ta=0.0lf,tb=1.0lf,tc=0.0lf,td=0.0lf;
+    double base=0.0lf,tbase=0.0lf;
+    if(k<length) {
+        deltaSystem(j,k,length,stride,0,a,b,c,d);base=cell(j,2);
+        if(thermal==0) {deltaSystem(j,k,length,stride,1,ta,tb,tc,td);tbase=cell(j,4);}
+    }
+    double rem=d,trem=td;
+    solution[k]=0.0lf;tsolution[k]=0.0lf;
+    syncShared();
+    for(int iteration=0;iteration<=maxRefinements;iteration++) {
+        // Row scaling keeps diagonal coefficients bounded even on stiff fine grids.
+        lower[k]=float(a/b);diagonal[k]=1.0;upper[k]=float(c/b);rhs[k]=float(rem/b);
+        tlower[k]=float(ta/tb);tdiagonal[k]=1.0;tupper[k]=float(tc/tb);trhs[k]=float(trem/tb);
+        syncShared();
+        // Limited-span PCR is a preconditioner, NOT accepted as an exact solve.
+        // FP64 residual corrections restore the original tridiagonal equation.
+        // A final full-span correction is available before rejecting the step.
+        pcr(k,length,iteration==maxRefinements?length:preconditionerSpan);
+        solution[k]+=double(rhs[k]/diagonal[k]);
+        if(thermal==0) tsolution[k]+=double(trhs[k]/tdiagonal[k]);
+        if(k==0) correctionNeeded=0u;
+        syncShared();
+        double applied=b*solution[k],tapplied=tb*tsolution[k];
+        if(k>0) {applied+=a*solution[k-1];tapplied+=ta*tsolution[k-1];}
+        if(k+1<length) {applied+=c*solution[k+1];tapplied+=tc*tsolution[k+1];}
+        rem=d-applied;trem=td-tapplied;
+        double err=abs(rem)/max(abs(base),oxygenReference);
+        if(thermal==0) err=max(err,abs(trem)/max(abs(tbase),1.0lf));
+        bool bad=k<length && (isnan(err)||isinf(err)||err>linearTolerance);
+        if(bad) atomicOr(correctionNeeded,1u);
+        syncShared();
+        // At least one correction solve is mandatory, even if the first residual passes.
+        if(correctionNeeded==0u && iteration>=1) break;
+        if(iteration==maxRefinements && bad) atomicMax(status[0],uint(j+1));
+        syncShared();
+    }
+    if(k<length) {
+        double znew=base+solution[k];
+        if(isnan(znew)||isinf(znew)||znew < -linearTolerance*oxygenReference) atomicMax(status[0],uint(j+1));
+        state[2*count+j]=max(znew,0.0lf); // only roundoff-sized negative cancellation is clipped
+        if(thermal==0) {
+            double tnew=tbase+tsolution[k];
+            if(isnan(tnew)||isinf(tnew)||tnew<=0.0lf) atomicMax(status[0],uint(j+1));
+            state[4*count+j]=tnew;
+        }
+    }
+}

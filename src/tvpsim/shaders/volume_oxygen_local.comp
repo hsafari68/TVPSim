@@ -1,0 +1,69 @@
+#version 430 core
+#extension GL_ARB_gpu_shader_fp64 : require
+// DEFINES
+layout(local_size_x=LOCAL_SIZE) in;
+// COMMON
+layout(std430,binding=6) buffer OutputField { double outField[]; };
+uniform int axis, tilesPerLine;
+uniform double linearTolerance, oxygenReference;
+shared double iterate[BATCH*SLOTS];
+void syncShared(){memoryBarrierShared();barrier();}
+double bcO(int face,int key){return constants[30+3*face+key];}
+double boundaryQ(double D,double dx,int face){
+    int mode=int(bcO(face,0));double tr=bcO(face,2);
+    if(mode==1)return stepSize*2.0lf*D/(dx*dx);
+    if(mode==2 && tr>0.0lf && D>0.0lf)
+        return stepSize/(1.0lf/tr+dx/(2.0lf*D))/dx;
+    return 0.0lf;
+}
+void main(){
+    int group=groupIndex();
+    int tile=group%tilesPerLine, lineGroup=group/tilesPerLine;
+    int lane=int(gl_LocalInvocationID.x), slot=lane/BATCH;
+    int line=lineGroup*BATCH+lane%BATCH;
+    int length=shape[axis], lineCount=count/length;
+    if(lineGroup*BATCH>=lineCount)return; // uniform across the whole workgroup
+    int start,stride;
+    if(axis==0){start=line;stride=shape.y*shape.z;}
+    else if(axis==1){start=(line/shape.z)*shape.y*shape.z+line%shape.z;stride=shape.z;}
+    else{start=line*shape.z;stride=1;}
+    int k=tile*(SLOTS-2*HALO)+slot-HALO;
+    int j=start+k*stride;
+    bool valid=line<lineCount && k>=0 && k<length;
+    bool isResin=false;if(valid)isResin=mask[j]!=0u;
+    double base=valid?cell(j,2):0.0lf;
+    double a=0.0lf,c=0.0lf,b=1.0lf,d=0.0lf;
+    if(isResin){
+        double D=diffusion[j],dx=spacing[axis];
+        for(int side=0;side<2;side++){
+            int near=k+(side==0?-1:1),ij=j+(side==0?-stride:stride);
+            if(near>=0 && near<length && mask[ij]!=0u){
+                double q=stepSize*harmonic(D,diffusion[ij])/(dx*dx);
+                b+=q;if(side==0)a=q;else c=q;
+                d+=q*(cell(ij,2)-base);
+            }else{
+                #ifndef OXYGEN_NOFLUX
+                int face=(near<0 || near>=length)?2*axis+side:6;
+                double q=boundaryQ(D,dx,face);b+=q;d+=q*(bcO(face,1)-base);
+                #endif
+            }
+        }
+    }
+    double invb=1.0lf/b,an=a*invb,cn=c*invb,dn=d*invb;
+    iterate[lane]=0.0lf;syncShared();
+    for(int it=0;it<JACOBI_STEPS;it++){
+        double v=dn;
+        if(slot>0)v+=an*iterate[lane-BATCH];
+        if(slot+1<SLOTS)v+=cn*iterate[lane+BATCH];
+        syncShared();iterate[lane]=v;syncShared();
+    }
+    if(valid && slot>=HALO && slot<SLOTS-HALO){
+        double delta=iterate[lane];
+        double residual=d-(b*delta-a*iterate[lane-BATCH]-c*iterate[lane+BATCH]);
+        double value=base+delta;
+        if(isResin && (isnan(value)||isinf(value)||value< -linearTolerance*oxygenReference ||
+                      isnan(residual)||isinf(residual)||abs(residual)>linearTolerance*max(abs(base),oxygenReference)))
+            atomicMax(status[0],uint(j+1));
+        outField[j]=isResin?max(0.0lf,value):base;
+    }
+}

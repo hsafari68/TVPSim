@@ -1,0 +1,21 @@
+#version 430 core
+#extension GL_ARB_gpu_shader_fp64 : require
+layout(local_size_x=128) in;
+// COMMON
+layout(std430,binding=6) buffer SegmentsOut { uint segments[]; };
+uniform int axis,lineCount;
+void main(){
+    int line=groupIndex()*128+int(gl_LocalInvocationID.x);
+    if(line>=lineCount)return;
+    int start,stride,length=shape[axis];
+    if(axis==0){start=line;stride=shape.y*shape.z;}
+    else if(axis==1){start=(line/shape.z)*shape.y*shape.z+line%shape.z;stride=shape.z;}
+    else{start=line*shape.z;stride=1;}
+    int k=0;
+    while(k<length){
+        if(mask[start+k*stride]==0u){segments[start+k*stride]=0u;k++;continue;}
+        int first=k;while(k<length && mask[start+k*stride]!=0u)k++;
+        uint encoded=uint(first)|(uint(k-1)<<16);
+        for(int v=first;v<k;v++)segments[start+v*stride]=encoded;
+    }
+}
