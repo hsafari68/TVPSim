@@ -59,7 +59,7 @@ In examples 02 and 04, replace `path/to/lattice_orthographic_8rot` in `DOSE_BUND
 
 ## Citation
 
-If you use TVPSim in your research, please cite the version you used. The software citation is also available in [CITATION.cff](CITATION.cff).
+Safari, Hossein (2026). TVPSim: A GPU-Accelerated Photopolymerization Simulator for Tomographic Volumetric Printing. Technical University of Denmark. Software. <https://doi.org/10.11583/DTU.35060635.v1>
 
 ```bibtex
 @software{TVPSim,
@@ -67,7 +67,9 @@ If you use TVPSim in your research, please cite the version you used. The softwa
   title     = {{TVPSim: A GPU-Accelerated Photopolymerization Simulator for Tomographic Volumetric Printing}},
   year      = {2026},
   version   = {5.0.4},
-  publisher = {Technical University of Denmark}
+  publisher = {Technical University of Denmark},
+  doi       = {10.11583/DTU.35060635.v1},
+  url       = {https://doi.org/10.11583/DTU.35060635.v1}
 }
 ```
 

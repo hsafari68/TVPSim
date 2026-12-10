@@ -3,6 +3,7 @@ message: "Please cite TVPSim when using it in research."
 type: software
 title: "TVPSim: A GPU-Accelerated Photopolymerization Simulator for Tomographic Volumetric Printing"
 version: "5.0.4"
+doi: "10.11583/DTU.35060635.v1"
 authors:
   - family-names: Safari
     given-names: Hossein
@@ -14,5 +15,6 @@ preferred-citation:
       given-names: Hossein
   year: 2026
   version: "5.0.4"
+  doi: "10.11583/DTU.35060635.v1"
   publisher:
     name: Technical University of Denmark
